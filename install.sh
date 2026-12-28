@@ -3,8 +3,8 @@
 # 使い方: ./install.sh [切り替え先の入力ソースID]
 set -euo pipefail
 cd "$(dirname "$0")"
+. ./service.sh
 
-LABEL=local.esc2abc
 APP="$HOME/Applications/esc2abc.app"
 BIN="$APP/Contents/MacOS/esc2abc"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -17,22 +17,24 @@ fi
 xcrun --find swiftc >/dev/null 2>&1 || {
   echo "Swift がありません。xcode-select --install を実行してください" >&2; exit 1; }
 
-BUILD="$(mktemp -d)"
-trap 'rm -rf "$BUILD"' EXIT
-xcrun swiftc -O -swift-version 5 Sources/*.swift -o "$BUILD/esc2abc"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/esc2abc.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+NEW_APP="$STAGE/esc2abc.app"
 
-if [[ -n "$SOURCE_ID" ]] && ! "$BUILD/esc2abc" --list | cut -f1 | grep -Fxq "$SOURCE_ID"; then
+xcrun swiftc -O -swift-version 5 Sources/*.swift -o "$STAGE/esc2abc"
+
+if [[ -n "$SOURCE_ID" ]] && ! "$STAGE/esc2abc" --list | cut -f1 | grep -Fxq -- "$SOURCE_ID"; then
   echo "入力ソースが見つかりません: $SOURCE_ID" >&2
   echo "選べる入力ソース:" >&2
-  "$BUILD/esc2abc" --list >&2
+  "$STAGE/esc2abc" --list >&2
   exit 1
 fi
 
-launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
-mkdir -p "$APP/Contents/MacOS" "$HOME/Library/LaunchAgents"
-cp "$BUILD/esc2abc" "$BIN"
+# 動いているものを止める前に、署名まで済ませた一式を用意する
+mkdir -p "$NEW_APP/Contents/MacOS"
+cp "$STAGE/esc2abc" "$NEW_APP/Contents/MacOS/esc2abc"
 
-cat > "$APP/Contents/Info.plist" <<PLIST_END
+cat > "$NEW_APP/Contents/Info.plist" <<PLIST_END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -44,18 +46,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST_END
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST_END
-codesign --force --sign - "$APP"
-# ビルドし直すと署名が変わり、以前の許可は効かなくなるので消しておく
-tccutil reset ListenEvent "$LABEL" >/dev/null 2>&1 || true
+codesign --force --sign - "$NEW_APP"
 
+BIN_XML="$(printf '%s' "$BIN" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
 ARGUMENT=""
 [ -z "$SOURCE_ID" ] || ARGUMENT="<string>$SOURCE_ID</string>"
-cat > "$PLIST" <<PLIST_END
+cat > "$STAGE/new.plist" <<PLIST_END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$BIN</string>$ARGUMENT</array>
+  <key>ProgramArguments</key><array><string>$BIN_XML</string>$ARGUMENT</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -63,12 +64,18 @@ cat > "$PLIST" <<PLIST_END
 </dict></plist>
 PLIST_END
 
-# bootout の完了は非同期なので、登録できるまで少し待つ
-for attempt in 1 2 3 4 5; do
-  launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null && break
-  [ "$attempt" -lt 5 ] || { echo "自動起動を登録できませんでした" >&2; exit 1; }
-  sleep 1
-done
+plutil -lint "$STAGE/new.plist" >/dev/null
+
+# ここから入れ替える。途中で失敗しても元には戻さず、再実行で直す
+stop_service || { echo "常駐を止められませんでした: $SERVICE" >&2; exit 1; }
+mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
+rm -rf "$APP"
+mv "$NEW_APP" "$APP"
+mv "$STAGE/new.plist" "$PLIST"
+# ビルドし直すと署名が変わり、以前の許可は効かなくなるので消しておく
+tccutil reset ListenEvent "$LABEL" >/dev/null 2>&1 || true
+launchctl bootstrap "gui/$UID" "$PLIST" || {
+  echo "自動起動を登録できませんでした。もう一度 ./install.sh を実行してください" >&2; exit 1; }
 
 echo "インストールしました。"
 echo "システム設定 > プライバシーとセキュリティ > 入力監視 で esc2abc をオンにしてください。"
