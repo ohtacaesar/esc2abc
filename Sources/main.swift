@@ -8,24 +8,20 @@ func stringProperty(_ source: TISInputSource, _ key: CFString) -> String? {
     return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
 }
 
-func boolProperty(_ source: TISInputSource, _ key: CFString) -> Bool {
-    guard let pointer = TISGetInputSourceProperty(source, key) else { return false }
-    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(pointer).takeUnretainedValue())
-}
-
-/// 選択できるキーボード入力ソースの一覧
-func selectableSources() -> [TISInputSource] {
-    let all = TISCreateInputSourceList(nil, false)?.takeRetainedValue() as? [TISInputSource] ?? []
-    return all.filter {
-        stringProperty($0, kTISPropertyInputSourceCategory) == kTISCategoryKeyboardInputSource as String
-            && boolProperty($0, kTISPropertyInputSourceIsSelectCapable)
-    }
+/// 選択できるキーボード入力ソースの一覧。ID を指定すると、そのソースだけに絞る。
+func selectableSources(id: String? = nil) -> [TISInputSource] {
+    var filter: [CFString: Any] = [
+        kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource as Any,
+        kTISPropertyInputSourceIsSelectCapable: true,
+    ]
+    if let id { filter[kTISPropertyInputSourceID] = id }
+    return TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] ?? []
 }
 
 /// 切り替え先。ID の指定がなければ、最後に使った英字入力ソースを使う。
 func alphabetSource(id: String?) -> TISInputSource? {
     if let id {
-        return selectableSources().first { stringProperty($0, kTISPropertyInputSourceID) == id }
+        return selectableSources(id: id).first
     }
     return TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue()
 }
@@ -91,13 +87,8 @@ final class KeyMonitor {
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let keyboardType = UInt32(event.getIntegerValueField(.keyboardEventKeyboardType))
-        var modifiers: Modifiers = []
-        if event.flags.contains(.maskControl) { modifiers.insert(.control) }
-        if event.flags.contains(.maskCommand) { modifiers.insert(.command) }
-        if event.flags.contains(.maskAlternate) { modifiers.insert(.option) }
-        if event.flags.contains(.maskShift) { modifiers.insert(.shift) }
 
-        guard isEscapeKey(keyCode: keyCode, modifiers: modifiers, baseCharacter: {
+        guard isEscapeKey(keyCode: keyCode, flags: event.flags, baseCharacter: {
             baseCharacter(keyCode: keyCode, keyboardType: keyboardType)
         }) else { return }
 
@@ -112,6 +103,13 @@ final class KeyMonitor {
 
 // MARK: - 起動
 
+/// 少し待ってから終了する。launchd が起動し直すので、次の起動でやり直せる。
+func exitForRetry(_ message: String) -> Never {
+    NSLog("%@", message)
+    sleep(10)
+    exit(1)
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 if arguments.first == "--list" {
@@ -123,19 +121,13 @@ if arguments.first == "--list" {
 }
 
 if !CGPreflightListenEventAccess() {
-    // 許可を求めて終了する。launchd が起動し直すので、許可されれば次の起動で動き出す。
+    // 許可されれば、次の起動で動き出す
     _ = CGRequestListenEventAccess()
-    NSLog("「入力監視」の許可を待っています")
-    sleep(10)
-    exit(1)
+    exitForRetry("「入力監視」の許可を待っています")
 }
 
 let monitor = KeyMonitor(sourceID: arguments.first)
-guard monitor.start() else {
-    NSLog("キー入力の監視を開始できません")
-    sleep(10)
-    exit(1)
-}
+guard monitor.start() else { exitForRetry("キー入力の監視を開始できません") }
 
 // 入力ソースの変更通知を受け取るため、AppKit のイベントループで待つ
 let app = NSApplication.shared
